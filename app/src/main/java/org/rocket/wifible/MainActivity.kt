@@ -15,16 +15,21 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
-import java.io.File
 import java.util.Random
 import java.util.UUID
 
 class MainActivity : AppCompatActivity() {
 
-    private val TAG = "ROCKET"
+    private val TAG = "ROCKET_BLE"
     private lateinit var output: TextView
     private var advertiser: BluetoothLeAdvertiser? = null
+    
+    // Флаг для управления циклом
     @Volatile private var spam = false
+    private var spamThread: Thread? = null
+    
+    // ВАЖНО: Сохраняем текущий коллбэк, чтобы правильно остановить рекламу
+    private var currentCallback: AdvertiseCallback? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -32,10 +37,6 @@ class MainActivity : AppCompatActivity() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         output = TextView(this)
 
-        val btnWifi = Button(this).apply {
-            text = "Показать сохранённые Wi-Fi (root)"
-            setOnClickListener { dumpWifi() }
-        }
         val btnStart = Button(this).apply {
             text = "Старт BLE-спам"
             setOnClickListener { startBleSpam() }
@@ -45,7 +46,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { stopBleSpam() }
         }
         
-        listOf(btnWifi, btnStart, btnStop, output).forEach { root.addView(it) }
+        listOf(btnStart, btnStop, output).forEach { root.addView(it) }
         setContentView(root)
 
         val bm = getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -59,39 +60,14 @@ class MainActivity : AppCompatActivity() {
         ), 1)
     }
 
-    private fun dumpWifi() {
-        // Файлы, где Android хранит пароли (требуют Root)
-        val paths = listOf(
-            "/data/misc/apexdata/com.android.wifi/WifiConfigStore.xml", // Android 10+
-            "/data/misc/wifi/WifiConfigStore.xml",                        // Android 9-
-            "/data/misc/wifi/wpa_supplicant.conf"                         // Старые версии
-        )
-        val sb = StringBuilder()
-        for (p in paths) {
-            val f = File(p)
-            if (f.exists() && f.canRead()) {
-                sb.append("=== Найдено в: $p ===\n")
-                val txt = f.readText()
-                // Грубый поиск SSID и паролей
-                val ssidRegex = Regex("<string name=\"SSID\">\"?([^\"<]+)\"?</string>")
-                val pskRegex = Regex("<string name=\"PreSharedKey\">\"?([^\"<]+)\"?</string>")
-                val ssids = ssidRegex.findAll(txt).map { it.groupValues[1] }.toList()
-                val psks = pskRegex.findAll(txt).map { it.groupValues[1] }.toList()
-                for (i in ssids.indices) {
-                    sb.append("Сеть: ").append(ssids[i]).append("\nПароль: ")
-                       .append(psks.getOrNull(i) ?: "(скрыт/пустой)").append("\n\n")
-                }
-            } else {
-                sb.append("$p — НЕТ ДОСТУПА (нужен Root)\n")
-            }
-        }
-        output.text = sb.toString()
-    }
-
     private fun startBleSpam() {
-        if (advertiser == null) { output.text = "BLE Advertiser недоступен (нет BLE или выключен)"; return }
+        if (advertiser == null) { output.text = "BLE недоступен"; return }
+        if (spam) return // Уже запущен
+
         spam = true
-        Thread {
+        output.text = "BLE-спам запущен..."
+
+        spamThread = Thread {
             val rnd = Random()
             while (spam) {
                 try {
@@ -106,24 +82,69 @@ class MainActivity : AppCompatActivity() {
                         .setConnectable(false)
                         .setTimeout(0)
                         .build()
-                    advertiser?.startAdvertising(settings, data, object : AdvertiseCallback() {
+
+                    // Создаем коллбэк и сохраняем его
+                    val callback = object : AdvertiseCallback() {
                         override fun onStartFailure(errorCode: Int) {
                             Log.e(TAG, "Ошибка рекламы: $errorCode")
                         }
-                    })
-                    Thread.sleep(50) // Задержка между пакетами
-                    advertiser?.stopAdvertising(null)
-                } catch (e: Exception) {
+                    }
+                    currentCallback = callback
+                    
+                    advertiser?.startAdvertising(settings, data, callback)
+                    
+                    // Ждем, но проверяем флаг каждые 10 мс, чтобы быстро выйти
+                    var waited = 0
+                    while (spam && waited < 50) {
+                        Thread.sleep(10)
+                        waited += 10
+                    }
+                    
+                    // Обязательно останавливаем с ТЕМ ЖЕ коллбэком
+                    advertiser?.stopAdvertising(callback)
+
+
+} catch (e: Exception) {
                     Log.e(TAG, "BLE error", e)
                 }
             }
         }.start()
-        output.text = "BLE-спам запущен..."
     }
 
     private fun stopBleSpam() {
+        spam = false // Даем сигнал потоку завершиться
+        
+        // Принудительно останавливаем рекламу с сохраненным коллбэком
+        currentCallback?.let {
+            try {
+                advertiser?.stopAdvertising(it)
+            } catch (e: Exception) {
+                Log.e(TAG, "Ошибка при остановке: $e")
+            }
+            currentCallback = null
+        }
+        
+        // Ждем завершения потока (не блокируя UI надолго)
+        spamThread?.let { thread ->
+            Thread {
+                try {
+                    thread.join(1000) // Ждем до 1 секунды
+                } catch (e: InterruptedException) {
+                    Log.e(TAG, "Thread interrupted")
+                }
+                runOnUiThread { output.text = "BLE-спам остановлен." }
+            }.start()
+        } ?: run {
+            output.text = "BLE-спам остановлен."
+        }
+        
+        spamThread = null
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        // Гарантированная остановка при закрытии приложения
         spam = false
-        advertiser?.stopAdvertising(null)
-        output.text = "BLE-спам остановлен."
+        currentCallback?.let { advertiser?.stopAdvertising(it) }
     }
 }
